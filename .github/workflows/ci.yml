@@ -80,19 +80,56 @@ jobs:
       # which aborts with 42710 on any fresh database. Repairing that ledger
       # means rewriting already-applied migrations and would break the
       # checksum of the production database, so it is deliberately out of
-      # scope here — see the follow-on ladder in backend/docs/TENANCY.md.
+      # scope here — see the follow-on ladder in backend/docs/RLS-LADDER.md.
       #
-      # Materialising the schema with `db push` and applying the RLS migration
-      # explicitly reaches the same end state without touching the ledger.
-      # `db push` is acceptable here and only here: the target is a throwaway
+      # So the container is brought to the state production is already in:
+      # schema materialised, every pre-existing migration recorded as applied.
+      # `db push` is acceptable here and only here — the target is a throwaway
       # service container, never a real database.
       - name: Materialise schema (throwaway container)
         run: npx prisma db push --skip-generate
 
-      - name: Apply RLS migration
+      # `migrate resolve --applied` writes the ledger row without running the
+      # SQL, which is what we want: db push already produced the schema those
+      # migrations describe. Everything except the RLS migration is marked,
+      # leaving `migrate deploy` exactly one migration to apply — the same
+      # thing it will have to do against production.
+      - name: Record pre-existing migrations in the ledger
         run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-            -f prisma/migrations/20260729000000_rls_tenant_isolation/migration.sql
+          for dir in prisma/migrations/*/; do
+            name=$(basename "$dir")
+            if [ "$name" = "20260729000000_rls_tenant_isolation" ]; then continue; fi
+            npx prisma migrate resolve --applied "$name"
+          done
+
+      # The point of this step: the RLS migration is applied by the same
+      # command Fly's release_command runs, not by `psql -f`. A migration that
+      # has only ever run through psql has never proved it can be deployed —
+      # a checksum problem, a Prisma-side parse failure, or a statement Prisma
+      # splits differently would all surface for the first time in production.
+      - name: Apply RLS migration via prisma migrate deploy
+        run: npx prisma migrate deploy
+
+      # `migrate deploy` exits 0 when there is nothing to do, so assert the
+      # ledger actually recorded the RLS migration as applied and not failed.
+      - name: Assert the ledger recorded the RLS migration
+        run: |
+          npx prisma migrate status
+          applied=$(psql "$DATABASE_URL" -tAc "
+            SELECT count(*) FROM _prisma_migrations
+             WHERE migration_name = '20260729000000_rls_tenant_isolation'
+               AND finished_at IS NOT NULL
+               AND rolled_back_at IS NULL")
+          if [ "$applied" != "1" ]; then
+            echo "::error::RLS migration not recorded as applied (count=$applied)"
+            exit 1
+          fi
+
+      # Re-running must be a clean no-op. This proves the ledger is consistent
+      # and the checksum matches, which is the failure mode that would abort a
+      # future unrelated deploy.
+      - name: Assert migrate deploy is a no-op on re-run
+        run: npx prisma migrate deploy
 
       # Without this, a migration that applied but created nothing would let
       # every denial assertion below pass for the wrong reason: no policy

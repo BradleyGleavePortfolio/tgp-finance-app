@@ -4,9 +4,32 @@
 --   psql "$DATABASE_URL" -f prisma/migrations/20260729000000_rls_tenant_isolation/down.sql
 --   npx prisma migrate resolve --rolled-back 20260729000000_rls_tenant_isolation
 --
--- Disabling RLS is safe for app traffic today because the Prisma connection
--- role bypasses RLS (enforced by the precondition in migration.sql). It
--- removes the protection against direct Studio/dashboard/anon-key access.
+-- Scope of the rollback. The up-migration creates exactly four kinds of
+-- object, and this file removes all four:
+--
+--   1. 20 policies                       -> DROP POLICY
+--   2. RLS enabled + forced on 20 tables -> DISABLE ROW LEVEL SECURITY
+--      (DISABLE also clears the FORCE bit: relforcerowsecurity is only
+--       consulted while relrowsecurity is on, and re-running the
+--       up-migration sets both again)
+--   3. app.current_user_id()             -> DROP FUNCTION
+--   4. schema app and its USAGE grants   -> DROP SCHEMA
+--
+-- The up-migration alters no role attributes and grants nothing outside
+-- schema `app`, so there is nothing else to undo. `DROP SCHEMA app` is
+-- RESTRICT (the default) on purpose: if anything this backend does not own
+-- has since been created in `app`, the rollback aborts loudly rather than
+-- deleting it. Drop that object deliberately, then re-run.
+--
+-- No data is touched in either direction. What rolling back costs is the
+-- protection against direct Studio / dashboard / anon-key access. It does not
+-- change app traffic today, because the Prisma connection role bypasses RLS
+-- (see the precondition in migration.sql).
+--
+-- Verify afterwards:
+--   SELECT count(*) FROM pg_policies WHERE schemaname = 'public';   -- 0
+--   SELECT count(*) FROM pg_class WHERE relrowsecurity;             -- 0
+--   SELECT count(*) FROM pg_namespace WHERE nspname = 'app';        -- 0
 
 BEGIN;
 
@@ -53,5 +76,9 @@ ALTER TABLE "invite_codes" DISABLE ROW LEVEL SECURITY;
 ALTER TABLE "coach_promotion_audits" DISABLE ROW LEVEL SECURITY;
 
 DROP FUNCTION IF EXISTS app.current_user_id();
+
+-- RESTRICT (the default) so this aborts rather than silently deleting an
+-- object someone else put in `app`.
+DROP SCHEMA IF EXISTS app;
 
 COMMIT;

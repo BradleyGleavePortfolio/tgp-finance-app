@@ -43,16 +43,23 @@ BEGIN
   END IF;
 END $$;
 
--- 1) Supabase provisions service_role; make sure Prisma's connection bypasses
---    RLS there. Guarded because non-Supabase databases (CI, local dev) have no
---    such role and an unconditional ALTER would abort the migration.
-DO $$
-BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-    ALTER ROLE service_role BYPASSRLS;
-  END IF;
-END $$;
-
+-- 1) This migration deliberately does NOT alter any role's attributes.
+--
+--    An earlier draft ran `ALTER ROLE service_role BYPASSRLS` under a
+--    role-existence guard. Postgres restricts the BYPASSRLS attribute to
+--    superusers, and Supabase's `postgres` role is not one, so on the actual
+--    production database that statement raises
+--    `42501: must be superuser to change bypassrls attribute` and aborts the
+--    whole migration — and therefore the deploy.
+--
+--    It was also unnecessary. Supabase provisions `service_role` with
+--    BYPASSRLS already, and it is not the role Prisma connects as; DATABASE_URL
+--    points at `postgres`. The statement could only ever be a no-op or an
+--    error.
+--
+--    Changing which role the application connects as, and its RLS attributes,
+--    is slice 3 in backend/docs/RLS-LADDER.md. It is an operator action on the
+--    database, not something a migration should do to itself mid-deploy.
 CREATE SCHEMA IF NOT EXISTS app;
 
 CREATE OR REPLACE FUNCTION app.current_user_id()
@@ -266,17 +273,29 @@ CREATE POLICY "coach_promotion_audits_owner_access" ON "coach_promotion_audits"
   USING ("user_id" = app.current_user_id())
   WITH CHECK ("user_id" = app.current_user_id());
 
--- 4) Grants. Every statement is guarded on role existence so the migration
---    also applies cleanly to a vanilla Postgres (CI, local dev).
+-- 4) Grants, scoped to the one thing this migration creates: the `app` schema.
+--
+--    USAGE on a freshly created schema is not granted to anyone, so without
+--    these the Supabase roles cannot resolve app.current_user_id() and every
+--    policy above raises instead of evaluating. EXECUTE is granted to PUBLIC
+--    by default but is spelled out so a future REVOKE ... FROM PUBLIC does not
+--    silently break the policies.
+--
+--    Each statement is guarded on role existence so the migration also applies
+--    cleanly to a vanilla Postgres (CI, local dev), where these roles do not
+--    exist.
+--
+--    Deliberately no grants on schema `public`. An earlier draft added
+--    `GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role` and friends.
+--    Supabase already grants those at project creation, so the statements were
+--    no-ops there and skipped everywhere else — but they made the rollback
+--    dishonest, because a REVOKE in down.sql would have stripped privileges
+--    this migration never granted.
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-    GRANT USAGE ON SCHEMA public TO service_role;
     GRANT USAGE ON SCHEMA app TO service_role;
     GRANT EXECUTE ON FUNCTION app.current_user_id() TO service_role;
-    GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
-    GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
-    GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO service_role;
   END IF;
 
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN

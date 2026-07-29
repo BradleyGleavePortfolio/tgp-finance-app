@@ -95,7 +95,13 @@ which is the correct failure direction, but is still an outage.
 
 **Work:**
 1. Create a dedicated application role with `NOBYPASSRLS NOSUPERUSER` and the
-   same table grants the live `rls_probe` test role gets.
+   same table grants the live `rls_probe` test role gets. This is an operator
+   action against the database, **not** a migration statement. Changing role
+   attributes requires superuser, which Supabase's `postgres` role does not
+   have — a migration that tried would abort mid-deploy with
+   `42501: must be superuser to change bypassrls attribute`. Slice 1
+   originally carried an `ALTER ROLE service_role BYPASSRLS` for this reason
+   and it was removed.
 2. Point `DATABASE_URL` at it behind a flag so revert is a secret change and
    a restart, not a `DROP POLICY`.
 3. Remove the fail-closed precondition from
@@ -136,9 +142,15 @@ empty, which means:
 
 - disaster recovery cannot restore schema from the ledger,
 - a new environment cannot be stood up with `migrate deploy`,
-- CI's `rls-live` job has to use `db push` plus explicit SQL,
+- CI's `rls-live` job has to reach the production-equivalent state with
+  `db push` plus `migrate resolve --applied` before it can run
+  `migrate deploy` at all,
 - and this is now more load-bearing than it was, because `release.sh` no
   longer papers over migration failures with `db push`.
+
+CI does now apply the RLS migration through `prisma migrate deploy` rather
+than `psql -f`, so the specific migration this ladder introduces is proven
+deployable. What remains unproven is a build from empty.
 
 **Why it is not fixed here:** the fix rewrites migrations that are already
 applied. Prisma stores a checksum per migration, so editing either file makes
@@ -161,4 +173,5 @@ anyone runs it on production):
 
 **Acceptance:** `migrate deploy` succeeds against an empty database, and
 `migrate status` is clean against a production clone. Once true, CI's
-`rls-live` job should drop `db push` and use `migrate deploy` instead.
+`rls-live` job should drop its `db push` and `migrate resolve --applied`
+scaffolding and run `migrate deploy` alone against an empty container.

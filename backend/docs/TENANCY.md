@@ -113,14 +113,51 @@ call site that intentionally runs without a tenant GUC.
 
 ### The migration is fail-closed
 
-RLS is invisible to a role with SUPERUSER or BYPASSRLS, so a migration that
-"succeeded" against such a role proves nothing. The migration therefore
-aborts up front if `current_user` does not bypass RLS — applying policies as
-a role that they would immediately lock out is never what an operator meant.
+The precondition aborts the migration when `current_user` does **not** bypass
+RLS. The direction is counter-intuitive, so the reasoning matters.
 
-Supabase role grants (`service_role`, `anon`, `authenticated`) are wrapped in
-`pg_roles` existence guards so the migration also applies to a vanilla
-Postgres in CI, where those roles do not exist.
+`migrate deploy` runs from the Fly release_command against the same
+`DATABASE_URL` the runtime uses, so `current_user` during the migration is the
+role the app will connect as. Slice 2 has not landed: most services still call
+`prisma.<model>` directly, so no tenant GUC is set on the transactions
+carrying real traffic. If the connecting role were subject to these policies
+today, `app.current_user_id()` would be NULL on every one of those queries and
+every read would return zero rows.
+
+So the check is not "prove RLS constrains you". It is "refuse to hand a loaded
+gun to a process that is standing in front of it". Applying policies as a role
+they would immediately lock out is never what an operator meant.
+
+The corollary is the honest one: today these policies protect against direct
+Studio / dashboard / anon-key access, not against a service-layer bug. Slice 3
+in `RLS-LADDER.md` is where the runtime role flips to non-BYPASSRLS and this
+precondition is removed, in that order, in its own PR.
+
+The migration alters no role attributes. An earlier draft ran
+`ALTER ROLE service_role BYPASSRLS`; Postgres restricts that attribute to
+superusers and Supabase's `postgres` role is not one, so it would have aborted
+the migration against the real production database. It was also redundant —
+Supabase provisions `service_role` with BYPASSRLS, and Prisma connects as
+`postgres`.
+
+Grants to the Supabase roles (`service_role`, `anon`, `authenticated`) cover
+only the `app` schema this migration creates, and are wrapped in `pg_roles`
+existence guards so the migration also applies to a vanilla Postgres in CI,
+where those roles do not exist.
+
+### The migration is exercised by `migrate deploy`, not just `psql`
+
+CI's `rls-live` job brings a throwaway container to the state production is
+already in — schema materialised with `db push`, every prior migration marked
+with `migrate resolve --applied` — and then applies this migration with
+`prisma migrate deploy`, the same command the release_command runs. It asserts
+the `_prisma_migrations` row is present and unrolled-back, and that a second
+`migrate deploy` is a clean no-op.
+
+The `db push` and `resolve` scaffolding is there because `migrate deploy`
+still cannot build this schema from empty; see the duplicate-timestamp defect
+in the ladder. What it removes is the gap where the one migration this PR adds
+had never been applied by the command that will apply it in production.
 
 ### Excluded tables
 

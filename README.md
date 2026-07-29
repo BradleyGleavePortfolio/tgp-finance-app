@@ -419,7 +419,7 @@ professional before making financial decisions.
 | `.github/workflows/ci.yml` — backend | `npm ci`, lint, `tsc --noEmit`, `npm run build`, `npm test` |
 | `.github/workflows/ci.yml` — mobile | `npm ci`, `tsc --noEmit`, `npm test` |
 | Dependabot | Weekly grouped minor / patch update PRs for `backend/`, `mobile/`, and the workflows themselves |
-| `.github/workflows/ci.yml` — rls-live | Postgres service container, applies the RLS migration, runs the cross-tenant denial suite as a `NOBYPASSRLS` role |
+| `.github/workflows/ci.yml` — rls-live | Postgres service container, applies the RLS migration with `prisma migrate deploy`, asserts the ledger row, runs the cross-tenant denial suite as a `NOBYPASSRLS` role |
 | Fly release pipeline | `release_command = bash ./scripts/release.sh` runs `prisma migrate deploy` in a release-VM before traffic flips; any failure aborts the release |
 | EAS build (mobile) | `eas build --platform <ios|android> --profile production` — see `EAS-BUILD.md` |
 
@@ -449,7 +449,7 @@ Fitness backend (backend-spring-lake-3890)
 | 1 | No coach-side invite-code screen — coaches cannot add their first client | Stop-the-press | Sprint A Fix 1 in flight |
 | 2 | "I'm a Coach" returns 403 in production due to the dev-backdoor gate | Stop-the-press | Sprint A Fix 2 in flight (deep-link token flow) |
 | 3 | `PracticeSelectionScreen` invisible plus asymmetric write across pillars | Stop-the-press | Sprint A Fix 3 in flight (first-run gate plus symmetric dual write) |
-| 4 | `flyctl deploy --remote-only` known-degraded — see RUNBOOK.md for diagnostic steps | High | Tracked; manual `--local-only` works |
+| 4 | `flyctl deploy --remote-only` known-degraded — see RUNBOOK.md for diagnostic steps | High | Tracked; manual `--local-only` works, and must pass `--build-arg RELEASE_VERSION` |
 
 ## Roadmap
 

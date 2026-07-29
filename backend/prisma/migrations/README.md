@@ -101,19 +101,43 @@ the runtime is pointed at — check `DATABASE_URL` parity between the
 security control rather than a schema change, and it has two properties worth
 knowing before you touch it.
 
-**It refuses to apply as a role that bypasses RLS.** Policies are invisible to
-SUPERUSER and BYPASSRLS roles, so applying them as one proves nothing and
-would silently produce a database that looks protected and is not. The
-migration checks `pg_roles` up front and raises if `current_user` does not
-bypass RLS.
+**It refuses to apply as a role that does NOT bypass RLS.** Read that
+direction carefully — an earlier version of this paragraph said the opposite.
 
-That precondition inverts once slice 3 of the ladder flips the runtime role
-to non-BYPASSRLS (see `backend/docs/TENANCY.md`). It is removed in that PR,
-not before.
+`migrate deploy` runs from the Fly release_command with the same
+`DATABASE_URL` the runtime uses, so `current_user` during the migration is the
+role the app will connect as. Services do not yet route through
+`PrismaService.forCurrentTenant()` (that is slice 2), so if that role were
+subject to the policies, enabling them would make every read return zero rows
+and every write fail. The migration checks `pg_roles` up front and raises
+unless `current_user` has `rolsuper` or `rolbypassrls`.
 
-**It is reversible.** `down.sql` in the same directory drops all 20 policies,
-disables RLS on all 20 tables, and drops the function. Prisma does not run
-`down.sql` itself — apply it with `psql` and then:
+Until slice 2 and slice 3 land, RLS here is defense-in-depth against direct
+Studio / dashboard / anon-key access — not the control protecting app traffic.
+The precondition is what keeps that honest: it makes it impossible to apply
+the policies to a role they would immediately lock out. Slice 3 is the
+reviewed step that removes the check and flips the runtime role, and it cannot
+happen earlier without removing the guarantee. See `backend/docs/RLS-LADDER.md`.
+
+**It alters no role attributes.** In particular there is no
+`ALTER ROLE service_role BYPASSRLS`. Postgres restricts that attribute to
+superusers and Supabase's `postgres` role is not one, so the statement would
+abort the migration — and the whole deploy — against the real production
+database. It was also pointless: Supabase provisions `service_role` with
+BYPASSRLS already, and Prisma connects as `postgres`, not `service_role`.
+
+**It is reversible.** `down.sql` in the same directory removes everything the
+up-migration creates: 20 policies, RLS on 20 tables, the
+`app.current_user_id()` function, and the `app` schema along with the USAGE
+grants on it. The up-migration grants nothing outside schema `app` and changes
+no role attributes, so nothing else needs undoing. Verified end to end against
+Postgres: up -> 20 policies, down -> 0 policies, 0 `relrowsecurity`, no `app`
+schema, then up again -> 20.
+
+`DROP SCHEMA app` uses RESTRICT, so if something else has since been created
+in `app` the rollback aborts rather than deleting it.
+
+Prisma does not run `down.sql` itself — apply it with `psql` and then:
 
 ```
 npx prisma migrate resolve --rolled-back 20260729000000_rls_tenant_isolation

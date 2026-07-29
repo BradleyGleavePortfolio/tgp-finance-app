@@ -247,9 +247,18 @@ deploy-backend.yml` workflow runs typecheck, tests, and an env gate before
 calling `flyctl deploy --remote-only`. The same image can be built locally:
 
 ```
-flyctl deploy --app tgp-finance-api          # from backend/, picks up fly.toml
-docker build -t tgp-finance-api .            # local-only, same Dockerfile
+# from backend/, picks up fly.toml
+flyctl deploy --app tgp-finance-api --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
+
+# same Dockerfile, no Fly involved
+docker build -t tgp-finance-api --build-arg RELEASE_VERSION="$(git rev-parse HEAD)" .
 ```
+
+`RELEASE_VERSION` is required on any path that builds. The production stage
+sets `NODE_ENV=production` and the boot validator rejects an image that cannot
+name its own commit, so the Dockerfile fails the build outright when the arg is
+missing rather than shipping something that will not start. See
+`docs/DEPLOY.md` > "Release provenance".
 
 **Dockerfile + Prisma quirk worth knowing.** `package.json` has
 `postinstall: prisma generate`, and the `prisma` CLI lives in
@@ -367,17 +376,28 @@ docker run --rm -d -p 5432:5432 \
   -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=tgp_rls_test postgres:16
 
 export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/tgp_rls_test
+
+# Bring the container to the state production is already in.
 npx prisma db push --skip-generate
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
-  -f prisma/migrations/20260729000000_rls_tenant_isolation/migration.sql
+for dir in prisma/migrations/*/; do
+  name=$(basename "$dir")
+  if [ "$name" = "20260729000000_rls_tenant_isolation" ]; then continue; fi
+  npx prisma migrate resolve --applied "$name"
+done
+
+# Then apply the RLS migration the way the release_command will.
+npx prisma migrate deploy
 
 RLS_TEST_DATABASE_URL="$DATABASE_URL" npx jest test/rls-live.spec.ts
 ```
 
-`db push` rather than `migrate deploy` is deliberate: the ledger has a
-duplicate-timestamp defect that blocks `migrate deploy` on a fresh database.
-It is documented in `prisma/migrations/README.md` and does not affect
-production. CI runs the same sequence in the `rls-live` job.
+The `db push` plus `migrate resolve --applied` preamble is deliberate: the
+ledger has a duplicate-timestamp defect that blocks `migrate deploy` from
+building this schema from empty. It is documented in
+`prisma/migrations/README.md` and does not affect production. Marking the
+prior migrations applied leaves `migrate deploy` exactly one migration to run,
+which is the same work it does against production. CI runs this same sequence
+in the `rls-live` job.
 
 The suite connects as a purpose-built `rls_probe` role with
 `NOBYPASSRLS NOSUPERUSER`, because the normal application role bypasses RLS

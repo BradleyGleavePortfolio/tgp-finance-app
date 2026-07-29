@@ -58,6 +58,18 @@ common/
   `{ data: <body>, success: true, timestamp: <ISO> }`. The mobile
   API client unwraps in its single response interceptor, so
   consumers see the original body.
+
+  It is registered globally with no route exclusions, which means
+  `/health`, `/health/deep` and `/system/release-info` are wrapped too.
+  Anything reading those endpoints as an operator tool must go through
+  `.data`. The deploy workflow's smoke checks got this wrong once —
+  reading `release_sha` off the top level, where it is always
+  `undefined` — so field extraction now lives in
+  `backend/scripts/smoke-extract.js` with `test/smoke-extract.spec.ts`
+  pinning both the expressions and the fact that the workflow calls
+  them. The fixtures in that suite are built by piping the real
+  handlers through this interceptor, so changing the envelope keys
+  fails the suite rather than the next deploy.
 - **`TenantContextInterceptor`** — registered **first** in
   `app.module.ts`, which makes it the outermost interceptor, so its
   AsyncLocalStorage scope is still open while the route handler runs.

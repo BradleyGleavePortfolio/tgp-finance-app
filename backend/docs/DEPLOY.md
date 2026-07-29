@@ -57,8 +57,14 @@ The workflow at `.github/workflows/deploy-backend.yml` runs:
 3. `nest build`
 4. `jest --ci`
 5. Required-env gate (mirrors `src/main.ts` so a missing secret can never reach Fly)
-6. `flyctl deploy --remote-only --strategy rolling`
-7. Smoke checks against `/health` (and best-effort `/health/deep` + `/system/release-info`)
+6. `flyctl deploy --remote-only --strategy rolling`, with
+   `--build-arg RELEASE_VERSION` set to the SHA the job resolved from the
+   checked-out ref (`git rev-parse HEAD`, not `github.sha` — those differ
+   under `workflow_dispatch`)
+7. Smoke checks against `/health`, `/system/release-info`, and `/health/deep`.
+   All three **fail the job**; the last two used to end in `|| true`, which
+   meant a rolling deploy that left the old image in place still reported
+   green.
 
 Triggers:
 
@@ -85,8 +91,16 @@ reviewers there to enforce a manual approval before any deploy proceeds.
 
 ```sh
 cd backend
-fly deploy --remote-only --config fly.toml --strategy rolling
+fly deploy --remote-only --config fly.toml --strategy rolling \
+  --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
 ```
+
+`--build-arg RELEASE_VERSION` is not optional. The runtime stage sets
+`NODE_ENV=production`, and `src/common/env.ts` refuses to boot a production
+image that cannot name its own commit — an image built without it is an image
+that will not start. The Dockerfile fails the build outright rather than
+letting you find that out partway through a rolling deploy. See
+[Release provenance](#release-provenance).
 
 Use this when:
 
@@ -119,19 +133,53 @@ the `_prisma_migrations` recovery flow are identical to the CI path.
       `/system/trust-meta` are still `false` (they remain concierge
       until the export pipeline is built).
 
+## Release provenance
+
+Every image must be able to name the commit it was built from. `RELEASE_VERSION`
+is the Docker build arg that carries it; `src/system/release-info.ts` reads it
+(with `RELEASE_SHA` as an explicit override) and serves it as `release_sha`.
+
+It is enforced in three places, deliberately overlapping:
+
+| Where | What it does |
+|---|---|
+| `Dockerfile`, production stage | Fails the build when the arg is empty. Catches every deploy path, including ones nobody documented. |
+| `src/common/env.ts` | Refuses to boot when `NODE_ENV=production` and neither `RELEASE_SHA` nor `RELEASE_VERSION` is set. |
+| `deploy-backend.yml` smoke check | Fails the job when the live `release_sha` is not the SHA the job built. |
+
+`FLY_RELEASE_VERSION` is **not** a substitute. It is Fly's monotonic release
+counter (`v42`) and cannot identify a commit; it is reported separately as
+`fly_release_version`.
+
+The rollback path (`fly deploy --image ...`) does not build, so it needs no
+build arg — it redeploys an image that already carries its own.
+
 ## Post-deploy checks
 
-The CI workflow already runs smoke checks. If you're deploying manually, do
-the same by hand:
+The CI workflow runs these and **fails** on them; the release-info and
+database checks are no longer best-effort. If you deploy manually, do the same
+by hand.
+
+Responses go through `TransformInterceptor`, so the payload is under `.data`:
 
 ```sh
 curl -fsS https://tgp-finance-api.fly.dev/health | jq
-curl -fsS https://tgp-finance-api.fly.dev/health/deep | jq      # PR #86, optional
-curl -fsS https://tgp-finance-api.fly.dev/system/release-info | jq  # PR #86, optional
+
+# release_sha must equal the commit you deployed
+curl -fsS https://tgp-finance-api.fly.dev/system/release-info | jq -r '.data.release_sha'
+git rev-parse HEAD
+
+curl -fsS https://tgp-finance-api.fly.dev/health/deep | jq '.data.checks.database'
 ```
 
-If `/health/deep` returns `status: degraded`, the DB ping failed but the VM
-is still serving — investigate Supabase before rolling forward.
+The workflow reads the same fields through `scripts/smoke-extract.js`, which is
+covered by `test/smoke-extract.spec.ts` — use it rather than hand-rolling a
+`jq` path if you are scripting this.
+
+If `/health/deep` reports `status: degraded` but `checks.database.ok` is
+`true`, the AI circuit breaker is open — an upstream condition, not a bad
+release. A false `checks.database.ok` is what should stop a rollout;
+investigate Supabase before rolling forward.
 
 If the federation surface is enabled, also smoke-check it once after
 the deploy:
@@ -158,9 +206,14 @@ fly deploy --remote-only --image registry.fly.io/tgp-finance-api:deployment-<has
 ```
 
 If a migration is the cause: `prisma migrate resolve --rolled-back <name>`
-inside a one-off Fly machine, then redeploy. `release.sh` already auto-marks
-failed migrations as rolled back, but it does not undo *successful*
-migrations — for those use a forward-fix migration, not a manual `DROP`.
+inside a one-off Fly machine, then redeploy. `release.sh` no longer marks
+anything rolled back on your behalf and no longer falls back to
+`db push --accept-data-loss` — a migration failure aborts the release and no
+traffic is shifted. Diagnose with `prisma migrate status` first and pick the
+matching recovery from RUNBOOK.md > "Recovering a diverged migration ledger".
+
+Neither path undoes a *successful* migration. For those use a forward-fix
+migration, not a manual `DROP`.
 
 ## Concurrency
 

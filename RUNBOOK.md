@@ -22,8 +22,16 @@ Last verified: 2026-05-09. Latest commit on `main`: `cdcacba feat(stage-3): coac
 ## Deploy
 
 ```bash
-flyctl deploy -a tgp-finance-api
+flyctl deploy -a tgp-finance-api --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
 ```
+
+`--build-arg RELEASE_VERSION` is mandatory on every path that builds an image.
+The production stage sets `NODE_ENV=production`, and the boot validator refuses
+to start an image that cannot name its own commit, so an image built without it
+will not run. The Dockerfile fails the build rather than letting that surface
+mid-rollout. The GitHub Actions workflow passes it automatically; a
+hand-rolled `flyctl deploy` does not. See `backend/docs/DEPLOY.md` >
+"Release provenance".
 
 The release-VM runs `bash ./scripts/release.sh`, which runs `prisma migrate deploy`. **Any** migration failure aborts the release and no traffic is shifted. The script is invoked via `bash` (not `sh`) because Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo pipefail`.
 
@@ -48,7 +56,15 @@ Remote builder deploys have intermittently failed with builder-OOM and intermitt
 1. Check the builder VM resource state at the top of the Fly logs. If the OOM signature appears (`Killed` or `out of memory` in the build phase), retry with `--local-only` to use Docker on your workstation.
 2. Confirm the multi-stage `Dockerfile` is not pulling in dev dependencies that bloat the production image. The production stage should be `node:20-slim` plus the prebuilt `dist/` plus `node_modules` (production-only) plus the Prisma CLI bundled for the release-VM.
 3. `flyctl secrets list -a tgp-finance-api` — confirm no secret was unset by the previous failed run; rerunning `flyctl secrets set` triggers a redeploy automatically.
-4. If still failing, `flyctl deploy --local-only` from a workstation with Docker. Local builds bypass the remote builder entirely.
+4. If still failing, deploy from a workstation with Docker. Local builds bypass the remote builder entirely:
+
+   ```bash
+   flyctl deploy -a tgp-finance-api --local-only \
+     --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
+   ```
+
+   The build arg is not optional here either. This path is reached during an
+   incident, which is the worst time to discover the image will not boot.
 
 The local-only path is reliable; the remote-only path is what is intermittently broken. Track in the issue tracker as a separate ticket.
 
@@ -138,7 +154,10 @@ flyctl releases -a tgp-finance-api
 flyctl deploy -a tgp-finance-api --image registry.fly.io/tgp-finance-api:<tag>
 ```
 
-Pick the last-good image tag from the releases list. If the bad release introduced a forward-only schema change, roll the migration manually before re-deploying — migrations are forward-only in production. The down step lives in source for emergencies but is not auto-applied.
+Pick the last-good image tag from the releases list. This path builds nothing,
+so it needs no `RELEASE_VERSION` — the image already carries the one it was
+built with, and `/system/release-info` will report that older commit. That
+is correct: it is what is running. If the bad release introduced a forward-only schema change, roll the migration manually before re-deploying — migrations are forward-only in production. The down step lives in source for emergencies but is not auto-applied.
 
 Never rebuild from a stale local checkout. Always deploy from `main` HEAD plus an explicit image tag.
 
@@ -163,7 +182,7 @@ flyctl machine list -a tgp-finance-api
 flyctl checks list -a tgp-finance-api
 ```
 
-The app exposes the Trust Center capability flags at `/api/system/trust-meta` and a release-info endpoint at `/api/system/release-info`.
+The app exposes the Trust Center capability flags at `/system/trust-meta` and a release-info endpoint at `/system/release-info`.
 
 `release_sha` is the deployed **commit SHA** and is the field that answers "is this fix actually live?". It resolves `RELEASE_SHA` then `RELEASE_VERSION` (the Docker build arg CI sets to the commit). It no longer falls back to `FLY_RELEASE_VERSION`, which is Fly's monotonic release counter (`v42`) and cannot identify a commit; that value is now reported separately as `fly_release_version`.
 
@@ -234,7 +253,7 @@ Coach role-selection code lives in `COACH_ACCESS_CODE`. Rotate before exposing t
 
 ## Sentry
 
-`SENTRY_DSN` optional. When unset, errors are not forwarded — the boot logs the no-op state at info level. `RELEASE_SHA` is surfaced on `/api/system/release-info`; verify the value matches the running deploy when triaging an error.
+`SENTRY_DSN` optional. When unset, errors are not forwarded — the boot logs the no-op state at info level. `RELEASE_SHA` is surfaced on `/system/release-info`; verify the value matches the running deploy when triaging an error.
 
 ---
 
