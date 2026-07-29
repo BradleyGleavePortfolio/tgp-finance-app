@@ -36,6 +36,128 @@ jobs:
       - name: Test
         run: npm test -- --ci --passWithNoTests=false
 
+  rls-live:
+    name: RLS live (cross-tenant denial + pool isolation)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tgp_rls_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/tgp_rls_test
+      RLS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/tgp_rls_test
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      # `prisma migrate deploy` cannot build this schema from empty. The
+      # 20260423000000_baseline and 20260423000000_init directories share a
+      # timestamp, so they sort adjacently and both run CREATE TYPE "Role",
+      # which aborts with 42710 on any fresh database. Repairing that ledger
+      # means rewriting already-applied migrations and would break the
+      # checksum of the production database, so it is deliberately out of
+      # scope here — see the follow-on ladder in backend/docs/RLS-LADDER.md.
+      #
+      # So the container is brought to the state production is already in:
+      # schema materialised, every pre-existing migration recorded as applied.
+      # `db push` is acceptable here and only here — the target is a throwaway
+      # service container, never a real database.
+      - name: Materialise schema (throwaway container)
+        run: npx prisma db push --skip-generate
+
+      # `migrate resolve --applied` writes the ledger row without running the
+      # SQL, which is what we want: db push already produced the schema those
+      # migrations describe. Everything except the RLS migration is marked,
+      # leaving `migrate deploy` exactly one migration to apply — the same
+      # thing it will have to do against production.
+      - name: Record pre-existing migrations in the ledger
+        run: |
+          for dir in prisma/migrations/*/; do
+            name=$(basename "$dir")
+            if [ "$name" = "20260729000000_rls_tenant_isolation" ]; then continue; fi
+            npx prisma migrate resolve --applied "$name"
+          done
+
+      # The point of this step: the RLS migration is applied by the same
+      # command Fly's release_command runs, not by `psql -f`. A migration that
+      # has only ever run through psql has never proved it can be deployed —
+      # a checksum problem, a Prisma-side parse failure, or a statement Prisma
+      # splits differently would all surface for the first time in production.
+      - name: Apply RLS migration via prisma migrate deploy
+        run: npx prisma migrate deploy
+
+      # `migrate deploy` exits 0 when there is nothing to do, so assert the
+      # ledger actually recorded the RLS migration as applied and not failed.
+      - name: Assert the ledger recorded the RLS migration
+        run: |
+          npx prisma migrate status
+          applied=$(psql "$DATABASE_URL" -tAc "
+            SELECT count(*) FROM _prisma_migrations
+             WHERE migration_name = '20260729000000_rls_tenant_isolation'
+               AND finished_at IS NOT NULL
+               AND rolled_back_at IS NULL")
+          if [ "$applied" != "1" ]; then
+            echo "::error::RLS migration not recorded as applied (count=$applied)"
+            exit 1
+          fi
+
+      # Re-running must be a clean no-op. This proves the ledger is consistent
+      # and the checksum matches, which is the failure mode that would abort a
+      # future unrelated deploy.
+      - name: Assert migrate deploy is a no-op on re-run
+        run: npx prisma migrate deploy
+
+      # Without this, a migration that applied but created nothing would let
+      # every denial assertion below pass for the wrong reason: no policy
+      # means no rows to deny, and an empty result set looks like a denial.
+      - name: Assert policies exist
+        run: |
+          count=$(psql "$DATABASE_URL" -tAc \
+            "SELECT count(*) FROM pg_policies WHERE schemaname = 'public'")
+          echo "RLS policies present: $count"
+          if [ "$count" -lt 20 ]; then
+            echo "::error::Expected at least 20 RLS policies, found $count"
+            exit 1
+          fi
+
+      # The suite skips itself when RLS_TEST_DATABASE_URL is unset. A silent
+      # skip in the one job whose purpose is proving tenant isolation is
+      # indistinguishable from a pass, so assert tests actually executed.
+      - name: Run live RLS suite
+        run: |
+          npx jest test/rls-live.spec.ts --ci --runInBand \
+            --json --outputFile=/tmp/rls-result.json
+          passed=$(node -p "require('/tmp/rls-result.json').numPassedTests")
+          echo "Live RLS tests passed: $passed"
+          if [ "$passed" -lt 1 ]; then
+            echo "::error::Live RLS suite executed no tests (skipped?)"
+            exit 1
+          fi
+
   mobile:
     name: Mobile (typecheck + test)
     runs-on: ubuntu-latest

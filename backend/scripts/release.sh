@@ -2,32 +2,40 @@
 # Fly release_command — runs once per deploy in a one-off VM with full env.
 #
 # Behavior:
-#  1. Try `prisma migrate deploy` (proper path).
-#  2. On baseline conflicts (P3005 schema not empty, P3018 migration failed
-#     because objects already exist, P3009 prior failed migration is
-#     blocking new ones): mark every failed migration as rolled-back so
-#     Prisma's migration table stops blocking, then forward-sync today's
-#     schema with `prisma db push --accept-data-loss --skip-generate`.
-#     Safe right now: prod DB has only test data.
-#  3. Any other failure aborts the deploy.
+#  1. Run `prisma migrate deploy`. Success -> deploy proceeds.
+#  2. Any failure aborts the deploy and prints remediation guidance.
+#
+# There is deliberately NO automatic fallback. A previous version of this
+# script recovered from P3005/P3009/P3018 by marking migrations rolled-back and
+# running `prisma db push --accept-data-loss`. Two problems with that:
+#
+#   - `db push` drops columns and tables that are absent from schema.prisma. It
+#     was justified by "prod only has test data", which stops being true
+#     silently and without a code change.
+#   - `db push` reconciles the schema but does not run migration SQL. Anything
+#     a migration does beyond table shape — RLS policies, functions, grants,
+#     backfills — is skipped. The tenant-isolation migration
+#     (20260729000000_rls_tenant_isolation) is exactly that kind of migration,
+#     so the fallback could silently ship a release with no RLS while reporting
+#     success.
+#
+# The recovery path is now an explicit, human-gated opt-in: set
+# ALLOW_DESTRUCTIVE_DB_PUSH=true in the release environment for one deploy.
+# See RUNBOOK.md > "Recovering a diverged migration ledger".
 #
 # Invoked as `bash ./scripts/release.sh` from fly.toml — bash ships with the
 # node:20-slim base image, so no extra packages are required.
-#
-# Each Prisma step is wrapped in `timeout` so a stuck advisory lock (left
-# behind by a previous release_command machine that hit Fly's wait-for-
-# destroyed timeout) fails the deploy with a useful error within minutes
-# instead of letting the release_command VM hang silently to the outer
-# flyctl release-command-timeout. If you see the timeout fire, a human
-# needs to clear the stale lock — see RUNBOOK.md.
 set -euo pipefail
 
-# `timeout` is provided by coreutils on the node:20-slim base image. Each
-# step gets enough headroom to handle a slow remote DB without ever sitting
-# longer than the outer flyctl release-command-timeout (15m).
+# `timeout` is provided by coreutils on the node:20-slim base image. Each step
+# gets enough headroom for a slow remote DB without ever sitting longer than
+# the outer flyctl release-command-timeout (15m). A stuck advisory lock left by
+# a previous release_command VM therefore fails with a useful error in minutes
+# instead of hanging silently.
 MIGRATE_TIMEOUT="${MIGRATE_TIMEOUT:-8m}"
 PUSH_TIMEOUT="${PUSH_TIMEOUT:-5m}"
 RESOLVE_TIMEOUT="${RESOLVE_TIMEOUT:-1m}"
+ALLOW_DESTRUCTIVE_DB_PUSH="${ALLOW_DESTRUCTIVE_DB_PUSH:-false}"
 
 echo "[release] attempting prisma migrate deploy (timeout: ${MIGRATE_TIMEOUT})..."
 
@@ -51,33 +59,50 @@ if [ "${MIGRATE_EXIT}" -eq 124 ] || [ "${MIGRATE_EXIT}" -eq 137 ]; then
   exit 1
 fi
 
-if grep -qE "P3005|P3018|P3009|database schema is not empty|is not managed by Prisma Migrate|No migration found in prisma/migrations|already exists|migrate found failed migrations" "$LOG"; then
-  echo "[release] baseline / failed-migration conflict detected — recovering"
-
-  # Extract any failed migration names from the log and mark them rolled-back
-  # so the migrations table stops blocking. `migrate resolve` is idempotent.
-  FAILED=$(grep -oE "[0-9]{14}_[a-zA-Z0-9_]+" "$LOG" | sort -u)
-  for m in $FAILED; do
-    echo "[release] marking failed migration $m as rolled-back"
-    timeout --preserve-status "${RESOLVE_TIMEOUT}" npx prisma migrate resolve --rolled-back "$m" || true
-  done
-
-  echo "[release] forward-syncing schema with db push --accept-data-loss (timeout: ${PUSH_TIMEOUT})"
-  set +e
-  timeout --preserve-status "${PUSH_TIMEOUT}" npx prisma db push --accept-data-loss --skip-generate
-  PUSH_EXIT=$?
-  set -e
-  if [ "${PUSH_EXIT}" -ne 0 ]; then
-    if [ "${PUSH_EXIT}" -eq 124 ] || [ "${PUSH_EXIT}" -eq 137 ]; then
-      echo "[release] FATAL: prisma db push exceeded ${PUSH_TIMEOUT} — likely stuck advisory lock." >&2
-    else
-      echo "[release] FATAL: prisma db push failed (exit ${PUSH_EXIT})." >&2
-    fi
-    exit 1
-  fi
-  echo "[release] schema pushed; consider reconciling _prisma_migrations baseline next release"
-  exit 0
+if [ "${ALLOW_DESTRUCTIVE_DB_PUSH}" != "true" ]; then
+  echo "[release] FATAL: prisma migrate deploy failed (exit ${MIGRATE_EXIT})." >&2
+  echo "[release] Deploy aborted. No automatic schema recovery is performed." >&2
+  echo "[release]" >&2
+  echo "[release] If this is a baseline/ledger divergence (P3005, P3009, P3018)," >&2
+  echo "[release] a human must review the diff before any forward-sync, because" >&2
+  echo "[release] 'prisma db push --accept-data-loss' drops columns and tables" >&2
+  echo "[release] absent from schema.prisma and skips migration SQL such as RLS" >&2
+  echo "[release] policies, functions, and grants." >&2
+  echo "[release]" >&2
+  echo "[release] See RUNBOOK.md > 'Recovering a diverged migration ledger'." >&2
+  exit 1
 fi
 
-echo "[release] migrate deploy failed for a non-baseline reason — aborting"
-exit 1
+# ---------------------------------------------------------------------------
+# Explicitly gated destructive recovery. Only reachable when an operator sets
+# ALLOW_DESTRUCTIVE_DB_PUSH=true for this deploy.
+# ---------------------------------------------------------------------------
+echo "[release] WARNING: ALLOW_DESTRUCTIVE_DB_PUSH=true — running gated schema recovery." >&2
+echo "[release] WARNING: this can drop columns/tables not present in schema.prisma," >&2
+echo "[release] WARNING: and does NOT apply RLS policies, functions, or grants." >&2
+
+FAILED=$(grep -oE "[0-9]{14}_[a-zA-Z0-9_]+" "$LOG" | sort -u || true)
+for m in $FAILED; do
+  echo "[release] marking failed migration $m as rolled-back"
+  timeout --preserve-status "${RESOLVE_TIMEOUT}" npx prisma migrate resolve --rolled-back "$m" || true
+done
+
+echo "[release] forward-syncing schema with db push --accept-data-loss (timeout: ${PUSH_TIMEOUT})"
+set +e
+timeout --preserve-status "${PUSH_TIMEOUT}" npx prisma db push --accept-data-loss --skip-generate
+PUSH_EXIT=$?
+set -e
+if [ "${PUSH_EXIT}" -ne 0 ]; then
+  if [ "${PUSH_EXIT}" -eq 124 ] || [ "${PUSH_EXIT}" -eq 137 ]; then
+    echo "[release] FATAL: prisma db push exceeded ${PUSH_TIMEOUT} — likely stuck advisory lock." >&2
+  else
+    echo "[release] FATAL: prisma db push failed (exit ${PUSH_EXIT})." >&2
+  fi
+  exit 1
+fi
+
+echo "[release] schema pushed." >&2
+echo "[release] REQUIRED FOLLOW-UP: re-apply any non-schema migration SQL (RLS" >&2
+echo "[release] policies, functions, grants) and reconcile the _prisma_migrations" >&2
+echo "[release] baseline before the next release. Unset ALLOW_DESTRUCTIVE_DB_PUSH now." >&2
+exit 0

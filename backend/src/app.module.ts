@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -42,7 +42,7 @@ import { TenantGuard } from './auth/guards/tenant.guard';
 import { ClientCoachLinkedGuard } from './auth/guards/client-coach-linked.guard';
 import { AdminModule } from './admin/admin.module';
 import { InvitesModule } from './invites/invites.module';
-import { RlsContextMiddleware } from './common/middleware/rls-context.middleware';
+import { TenantContextInterceptor } from './common/interceptors/tenant-context.interceptor';
 
 @Module({
   imports: [
@@ -109,6 +109,15 @@ import { RlsContextMiddleware } from './common/middleware/rls-context.middleware
     // Global exception filter — structured errors, no stack traces
     { provide: APP_FILTER, useClass: HttpExceptionFilter },
 
+    // Tenant context must be the OUTERMOST interceptor: it opens the
+    // AsyncLocalStorage scope that PrismaService.forCurrentTenant() reads, and
+    // that scope has to still be open when the route handler runs. Interceptors
+    // registered first wrap the ones registered after them.
+    //
+    // Registered as an interceptor rather than middleware because middleware
+    // runs before the guard chain, where request.user does not exist yet.
+    { provide: APP_INTERCEPTOR, useClass: TenantContextInterceptor },
+
     // Decimal → Number conversion runs BEFORE the envelope wrap so the mobile
     // client continues to receive numeric JSON for money fields after the
     // Float→Decimal schema migration. Safe because money columns are capped at
@@ -141,11 +150,4 @@ import { RlsContextMiddleware } from './common/middleware/rls-context.middleware
     { provide: APP_GUARD, useClass: ClientCoachLinkedGuard },
   ],
 })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer): void {
-    // RLS context is defense-in-depth for future non-service-role query paths.
-    // Register globally so any authenticated request that has req.user populated
-    // can expose app.current_user_id to PostgreSQL policies.
-    consumer.apply(RlsContextMiddleware).forRoutes('*');
-  }
-}
+export class AppModule {}

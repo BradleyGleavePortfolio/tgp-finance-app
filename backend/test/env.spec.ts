@@ -34,8 +34,33 @@ describe('checkRequiredEnv', () => {
   it('warns (non-fatal) when CORS_ORIGINS is unset in production', () => {
     const env = baseEnv();
     env.NODE_ENV = 'production';
+    env.RELEASE_VERSION = 'abc123';
     const r = checkRequiredEnv(env);
     expect(r.warnings.some((w) => w.includes('CORS_ORIGINS'))).toBe(true);
+    expect(r.ok).toBe(true);
+  });
+
+  it('rejects a production boot with no release provenance', () => {
+    const env = baseEnv();
+    env.NODE_ENV = 'production';
+    const r = checkRequiredEnv(env);
+    expect(r.warnings.some((w) => w.includes('Release provenance missing'))).toBe(true);
+    expect(r.ok).toBe(false);
+  });
+
+  it('accepts either RELEASE_SHA or RELEASE_VERSION as provenance', () => {
+    for (const key of ['RELEASE_SHA', 'RELEASE_VERSION']) {
+      const env = baseEnv();
+      env.NODE_ENV = 'production';
+      env[key] = 'abc123';
+      const r = checkRequiredEnv(env);
+      expect(r.warnings.some((w) => w.includes('Release provenance missing'))).toBe(false);
+    }
+  });
+
+  it('does not require release provenance outside production', () => {
+    const r = checkRequiredEnv(baseEnv());
+    expect(r.warnings.some((w) => w.includes('Release provenance missing'))).toBe(false);
     expect(r.ok).toBe(true);
   });
 });

@@ -22,10 +22,20 @@ Last verified: 2026-05-09. Latest commit on `main`: `cdcacba feat(stage-3): coac
 ## Deploy
 
 ```bash
-flyctl deploy -a tgp-finance-api
+flyctl deploy -a tgp-finance-api --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
 ```
 
-The release-VM runs `bash ./scripts/release.sh`, which wraps `prisma migrate deploy` with baseline-recovery fallback for Prisma errors P3005 / P3009 / P3018. If migration fails for any other reason the release aborts and no traffic is shifted. The script is invoked via `bash` (not `sh`) because Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo pipefail`.
+`--build-arg RELEASE_VERSION` is mandatory on every path that builds an image.
+The production stage sets `NODE_ENV=production`, and the boot validator refuses
+to start an image that cannot name its own commit, so an image built without it
+will not run. The Dockerfile fails the build rather than letting that surface
+mid-rollout. The GitHub Actions workflow passes it automatically; a
+hand-rolled `flyctl deploy` does not. See `backend/docs/DEPLOY.md` >
+"Release provenance".
+
+The release-VM runs `bash ./scripts/release.sh`, which runs `prisma migrate deploy`. **Any** migration failure aborts the release and no traffic is shifted. The script is invoked via `bash` (not `sh`) because Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo pipefail`.
+
+The script no longer falls back to `prisma db push --accept-data-loss` on baseline conflicts. Recovery is now a deliberate operator action — see [Recovering a diverged migration ledger](#recovering-a-diverged-migration-ledger).
 
 To run migrations only (without redeploying the app):
 
@@ -46,7 +56,15 @@ Remote builder deploys have intermittently failed with builder-OOM and intermitt
 1. Check the builder VM resource state at the top of the Fly logs. If the OOM signature appears (`Killed` or `out of memory` in the build phase), retry with `--local-only` to use Docker on your workstation.
 2. Confirm the multi-stage `Dockerfile` is not pulling in dev dependencies that bloat the production image. The production stage should be `node:20-slim` plus the prebuilt `dist/` plus `node_modules` (production-only) plus the Prisma CLI bundled for the release-VM.
 3. `flyctl secrets list -a tgp-finance-api` — confirm no secret was unset by the previous failed run; rerunning `flyctl secrets set` triggers a redeploy automatically.
-4. If still failing, `flyctl deploy --local-only` from a workstation with Docker. Local builds bypass the remote builder entirely.
+4. If still failing, deploy from a workstation with Docker. Local builds bypass the remote builder entirely:
+
+   ```bash
+   flyctl deploy -a tgp-finance-api --local-only \
+     --build-arg RELEASE_VERSION="$(git rev-parse HEAD)"
+   ```
+
+   The build arg is not optional here either. This path is reached during an
+   incident, which is the worst time to discover the image will not boot.
 
 The local-only path is reliable; the remote-only path is what is intermittently broken. Track in the issue tracker as a separate ticket.
 
@@ -80,6 +98,51 @@ Remediation:
    ```
 3. Re-run the GitHub Actions deploy workflow. The workflow now passes `--release-command-timeout 15m` and `release.sh` itself wraps each Prisma step in `timeout` so future hangs surface within minutes with a clear error rather than chewing the full Fly timeout.
 
+### Recovering a diverged migration ledger
+
+`release.sh` used to catch baseline conflicts and silently run `prisma db push --accept-data-loss`. That is gone. It was wrong for two independent reasons:
+
+- `db push --accept-data-loss` drops any column or table not present in `schema.prisma`, without confirmation, against production.
+- `db push` reconciles the **schema only**. It does not execute migration SQL, so it skips policies, functions, and grants. A release could come up with no RLS whatsoever and still report success.
+
+When `migrate deploy` fails, the release aborts. Diagnose before acting:
+
+```bash
+flyctl ssh console -a tgp-finance-api -C "npx prisma migrate status"
+```
+
+Then pick the matching recovery:
+
+| Situation | Action |
+|---|---|
+| Migration failed partway and left nothing behind | `npx prisma migrate resolve --rolled-back <name>`, then redeploy |
+| Migration's effects already exist (hand-applied, or a pre-ledger environment) | `npx prisma migrate resolve --applied <name>`, then redeploy |
+| Fresh/empty database hitting `42710 type "Role" already exists` | Known defect — duplicate timestamps on `20260423000000_baseline` and `20260423000000_init`. See `backend/prisma/migrations/README.md`. Production is unaffected |
+
+Re-verify after any resolve:
+
+```bash
+flyctl ssh console -a tgp-finance-api -C "npx prisma migrate status"
+```
+
+#### The destructive escape hatch
+
+If forward-syncing the schema really is correct and no column drop matters, `release.sh` honours:
+
+```
+ALLOW_DESTRUCTIVE_DB_PUSH=true
+```
+
+It defaults to `false` and prints loud warnings. Do not set this on production without a reason you would defend in a postmortem.
+
+After using it, `db push` will have skipped every non-schema migration — reconcile `_prisma_migrations` and re-apply the RLS migration by hand. Confirm RLS actually exists before calling the incident closed:
+
+```bash
+psql "$DATABASE_URL" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'public'"
+```
+
+A count of zero means tenant isolation is not deployed.
+
 ---
 
 ## Roll back
@@ -91,7 +154,10 @@ flyctl releases -a tgp-finance-api
 flyctl deploy -a tgp-finance-api --image registry.fly.io/tgp-finance-api:<tag>
 ```
 
-Pick the last-good image tag from the releases list. If the bad release introduced a forward-only schema change, roll the migration manually before re-deploying — migrations are forward-only in production. The down step lives in source for emergencies but is not auto-applied.
+Pick the last-good image tag from the releases list. This path builds nothing,
+so it needs no `RELEASE_VERSION` — the image already carries the one it was
+built with, and `/system/release-info` will report that older commit. That
+is correct: it is what is running. If the bad release introduced a forward-only schema change, roll the migration manually before re-deploying — migrations are forward-only in production. The down step lives in source for emergencies but is not auto-applied.
 
 Never rebuild from a stale local checkout. Always deploy from `main` HEAD plus an explicit image tag.
 
@@ -116,7 +182,11 @@ flyctl machine list -a tgp-finance-api
 flyctl checks list -a tgp-finance-api
 ```
 
-The app exposes the Trust Center capability flags at `/api/system/trust-meta` and a release-info endpoint at `/api/system/release-info` returning `RELEASE_SHA`, `RELEASE_NAME`, and the `package.json` version.
+The app exposes the Trust Center capability flags at `/system/trust-meta` and a release-info endpoint at `/system/release-info`.
+
+`release_sha` is the deployed **commit SHA** and is the field that answers "is this fix actually live?". It resolves `RELEASE_SHA` then `RELEASE_VERSION` (the Docker build arg CI sets to the commit). It no longer falls back to `FLY_RELEASE_VERSION`, which is Fly's monotonic release counter (`v42`) and cannot identify a commit; that value is now reported separately as `fly_release_version`.
+
+A production boot with neither `RELEASE_SHA` nor `RELEASE_VERSION` set is **fatal** — `assertRequiredEnv` refuses to start rather than serve traffic that cannot be attributed to a commit. The deploy workflow asserts the live `release_sha` equals the SHA it built before it will report success.
 
 ---
 
@@ -183,7 +253,7 @@ Coach role-selection code lives in `COACH_ACCESS_CODE`. Rotate before exposing t
 
 ## Sentry
 
-`SENTRY_DSN` optional. When unset, errors are not forwarded — the boot logs the no-op state at info level. `RELEASE_SHA` is surfaced on `/api/system/release-info`; verify the value matches the running deploy when triaging an error.
+`SENTRY_DSN` optional. When unset, errors are not forwarded — the boot logs the no-op state at info level. `RELEASE_SHA` is surfaced on `/system/release-info`; verify the value matches the running deploy when triaging an error.
 
 ---
 
@@ -207,7 +277,7 @@ This is the audit-flagged stop-the-press bug. The current gate is `ENABLE_DEV_BA
 
 ### Migration P3005 / P3009 / P3018 on deploy
 
-The release script handles these via baseline-recovery; if it still fails, the schema is in an unexpected state. Open `backend/docs/DEPLOY.md` and follow the baseline-repair procedure.
+The release script no longer auto-recovers from these — it aborts, deliberately. Follow [Recovering a diverged migration ledger](#recovering-a-diverged-migration-ledger) above, and `backend/prisma/migrations/README.md` for the known duplicate-timestamp defect that produces `42710 type "Role" already exists` on a fresh database.
 
 ### Perplexity sliding-window rate limit hits
 
@@ -218,7 +288,10 @@ The release script handles these via baseline-recovery; if it still fails, the s
 ## Companion docs
 
 - `README.md` — operator-facing reference (env vars, what is in the app, operator actions)
-- `backend/docs/DEPLOY.md` — full Fly deploy procedure plus baseline-recovery
+- `backend/docs/DEPLOY.md` — full Fly deploy procedure
+- `backend/docs/TENANCY.md` — tenant isolation layers and RLS wiring
+- `backend/docs/RLS-LADDER.md` — remaining RLS slices and the migration-ledger defect
+- `backend/prisma/migrations/README.md` — migration ledger and recovery
 - `backend/src/admin/README.md` — federation surface module-level doc
 - `mobile/DESIGN.md` — editorial register and brand doctrine
 - `EAS-BUILD.md` — mobile production build commands

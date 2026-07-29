@@ -12,9 +12,14 @@ primary_region = 'sjc'
 [deploy]
   # Run database migrations once per release, before new VMs boot.
   # Fly runs this in a temporary VM with full app env/secrets injected.
-  # Smart script: tries migrate deploy, falls back to db push --accept-data-loss
-  # on baseline conflicts (P3005/P3018 "already exists"). Safe right now
-  # because prod DB only has test data.
+  #
+  # The script runs `prisma migrate deploy` and aborts the release if it
+  # fails. It no longer falls back to `db push --accept-data-loss`: that
+  # fallback dropped any column or table absent from schema.prisma, and it
+  # skipped migration SQL entirely, so a release could ship with no RLS
+  # policies while still reporting success. Recovering a diverged ledger is
+  # now a deliberate operator action — see "Recovering a diverged migration
+  # ledger" in RUNBOOK.md.
   #
   # Invoke with bash explicitly: the script uses `set -euo pipefail` and other
   # bashisms, and Fly's release-VM `sh` is dash, which rejects them with

@@ -340,12 +340,13 @@ start:
 ```
 
 Fly runs this in a temporary VM with the app's secrets (`DATABASE_URL`, etc.)
-injected. The script wraps `prisma migrate deploy` with a baseline-recovery
-fallback (P3005/P3009/P3018) — see `backend/docs/DEPLOY.md` and
-`backend/scripts/release.sh`. It is invoked via `bash` (not `sh`) because
-Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo
-pipefail`. If the migration fails for a non-baseline reason, the release is
-aborted and no traffic is shifted. The `prisma` CLI is bundled into the
+injected. The script runs `prisma migrate deploy` and aborts the
+release on **any** failure — it no longer falls back to
+`db push --accept-data-loss`, which dropped columns and skipped migration SQL
+such as RLS policies. See `backend/docs/DEPLOY.md`,
+`backend/scripts/release.sh`, and "Recovering a diverged migration ledger" in
+`RUNBOOK.md`. It is invoked via `bash` (not `sh`) because Fly's release-VM
+`/bin/sh` is dash, which rejects the script's `set -euo pipefail`. The `prisma` CLI is bundled into the
 production image for this purpose (see `backend/Dockerfile`).
 
 To author a new migration locally:
@@ -418,7 +419,8 @@ professional before making financial decisions.
 | `.github/workflows/ci.yml` — backend | `npm ci`, lint, `tsc --noEmit`, `npm run build`, `npm test` |
 | `.github/workflows/ci.yml` — mobile | `npm ci`, `tsc --noEmit`, `npm test` |
 | Dependabot | Weekly grouped minor / patch update PRs for `backend/`, `mobile/`, and the workflows themselves |
-| Fly release pipeline | `release_command = bash ./scripts/release.sh` runs `prisma migrate deploy` with baseline-recovery fallback in a release-VM before traffic flips |
+| `.github/workflows/ci.yml` — rls-live | Postgres service container, applies the RLS migration with `prisma migrate deploy`, asserts the ledger row, runs the cross-tenant denial suite as a `NOBYPASSRLS` role |
+| Fly release pipeline | `release_command = bash ./scripts/release.sh` runs `prisma migrate deploy` in a release-VM before traffic flips; any failure aborts the release |
 | EAS build (mobile) | `eas build --platform <ios|android> --profile production` — see `EAS-BUILD.md` |
 
 ## Architecture
@@ -447,7 +449,7 @@ Fitness backend (backend-spring-lake-3890)
 | 1 | No coach-side invite-code screen — coaches cannot add their first client | Stop-the-press | Sprint A Fix 1 in flight |
 | 2 | "I'm a Coach" returns 403 in production due to the dev-backdoor gate | Stop-the-press | Sprint A Fix 2 in flight (deep-link token flow) |
 | 3 | `PracticeSelectionScreen` invisible plus asymmetric write across pillars | Stop-the-press | Sprint A Fix 3 in flight (first-run gate plus symmetric dual write) |
-| 4 | `flyctl deploy --remote-only` known-degraded — see RUNBOOK.md for diagnostic steps | High | Tracked; manual `--local-only` works |
+| 4 | `flyctl deploy --remote-only` known-degraded — see RUNBOOK.md for diagnostic steps | High | Tracked; manual `--local-only` works, and must pass `--build-arg RELEASE_VERSION` |
 
 ## Roadmap
 

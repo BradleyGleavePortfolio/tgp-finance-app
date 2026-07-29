@@ -72,6 +72,26 @@ ARG RELEASE_VERSION=""
 ENV RELEASE_VERSION=$RELEASE_VERSION
 ENV NODE_ENV=production
 
+# Release provenance is mandatory, and this is the only place that can enforce
+# it for every deploy path at once.
+#
+# This stage hardcodes NODE_ENV=production, and src/common/env.ts treats a
+# production boot with neither RELEASE_SHA nor RELEASE_VERSION as fatal. So an
+# image built without this arg is an image that cannot boot. The CI workflow
+# passes it, but `flyctl deploy` run by hand from a workstation — the
+# documented fallback when the remote builder is having a bad day — did not,
+# and would have produced exactly that image partway through a rolling deploy.
+#
+# Failing here costs a build. Failing at boot costs an outage during the
+# incident that sent someone to the local-only path in the first place.
+RUN if [ -z "$RELEASE_VERSION" ]; then \
+      echo "ERROR: RELEASE_VERSION build arg is empty." >&2; \
+      echo "  This image sets NODE_ENV=production and would refuse to boot:" >&2; \
+      echo "  release provenance is required (src/common/env.ts)." >&2; \
+      echo '  Build with: --build-arg RELEASE_VERSION=$(git rev-parse HEAD)' >&2; \
+      exit 1; \
+    fi
+
 RUN apt-get update -y && apt-get install -y openssl && rm -rf /var/lib/apt/lists/*
 
 # Copy manifests + Prisma schema. The schema is needed at install time so

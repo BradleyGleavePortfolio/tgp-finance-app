@@ -162,7 +162,7 @@ mobile/
 - [ ] Provision a personal Supabase project for local dev.
 - [ ] Generate a `JWT_SECRET` (`openssl rand -hex 32`).
 - [ ] Fill `.env`; run `npm run migrate`; run `npm run seed`; run `npm run dev`.
-- [ ] Hit `http://localhost:3000/api/health` — should return ok.
+- [ ] Hit `http://localhost:3000/health` — should return ok.
 - [ ] Sign in to the mobile app on a simulator with the seeded student account (`student@tgp-finance.demo` / `Demo1234!`).
 - [ ] Switch to the seeded coach account (`coach@tgp-finance.demo` / `Demo1234!`) and confirm the coach dashboard renders.
 - [ ] Run `cd backend && npm test && cd ../mobile && npm test`. All 244 backend plus 77 mobile tests should pass.
@@ -177,6 +177,7 @@ If anything in the day-one checklist fails, that is the first ticket.
 - `README.md` — operator-facing reference (env vars, what is in the app, operator actions, Stripe TBD, federation contract)
 - `RUNBOOK.md` — daily-ops handbook for `tgp-finance-api`
 - `EAS-BUILD.md` — mobile production build commands and common errors
-- `backend/docs/DEPLOY.md` — full Fly deploy procedure plus baseline-recovery
+- `backend/docs/DEPLOY.md` — full Fly deploy procedure
+- `backend/docs/TENANCY.md` — tenant isolation layers and how RLS is wired
 - `backend/src/admin/README.md` — federation surface module-level doc
 - `mobile/DESIGN.md` — editorial register and brand doctrine
