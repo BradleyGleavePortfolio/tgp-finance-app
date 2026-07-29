@@ -1,4 +1,4 @@
-# Multi-tenant isolation: how it's enforced today, and the RLS plan
+# Multi-tenant isolation: how it is enforced
 
 ## Where the trust boundaries are
 
@@ -9,7 +9,7 @@ The backend is a single Postgres database serving three roles:
   resources (notes, templates, alerts).
 - **student** — reads and writes their own user-keyed data.
 
-There are four enforcement layers, in order:
+There are five enforcement layers, in order:
 
 1. **JwtAuthGuard** (global) — verifies the Supabase JWT, hydrates
    `request.user = { id, role, coach_id }`. Any route without `@Public()`
@@ -26,6 +26,9 @@ There are four enforcement layers, in order:
    primary key and then mutates it should call the matching assertion
    between the read and the write. This is belt-and-suspenders; the route
    guards already cover the common case.
+5. **Postgres RLS** — policies on 20 user-keyed tables compare `user_id`
+   against the transaction-local `app.current_user_id` GUC. See
+   "Database layer: Postgres RLS" below for what is and is not live yet.
 
 ## Why service-layer guardrails matter even with route guards
 
@@ -49,140 +52,144 @@ Tests live in `test/tenancy.spec.ts` and pin down:
   (they must go through the coach service, which uses `coach_id` scoping),
 - a null record yields a generic Forbidden instead of leaking existence.
 
-## Why we don't ship full Postgres RLS yet
+## Database layer: Postgres RLS
 
-Row-Level Security would push the same enforcement *into* the database, so
-even a service bug (forgot the `where: { user_id }` filter) couldn't leak
-data. Adopting it in a single PR is risky for this codebase because:
+RLS is enabled and forced on 20 user-keyed tables by
+`prisma/migrations/20260729000000_rls_tenant_isolation/migration.sql`. It
+pushes the same enforcement *into* the database, so a service bug (a
+forgotten `where: { user_id }`) cannot leak another tenant's rows.
 
-- **The app connects with one Postgres role**, not per-user. RLS expects a
-  per-session principal (`SET LOCAL app.user_id = …`). Wiring that into
-  `PrismaService` requires a connection-pool-aware middleware that runs on
-  every request, plus a careful check that connection re-use across
-  requests doesn't leak the previous user's `app.user_id`.
-- **The Supabase service-role key bypasses RLS by definition.** Any code
-  path that uses `SUPABASE_SERVICE_ROLE_KEY` (today: auth admin operations,
-  some scheduled jobs) would also have to be audited so RLS is not silently
-  defeated.
-- **Cron / push jobs run as no user.** `PushSchedulerService` writes
-  `push_logs` for every user in the system. Under RLS that job either
-  needs an "system" exemption or to be split into per-user transactions,
-  both of which are non-trivial.
+### How the principal reaches Postgres
 
-The plan below stages the work so each step is shippable and reversible.
-
-## RLS migration plan
-
-The table list below is ordered by risk. Earliest tables are the simplest
-shape (single `user_id` foreign key, no service-role writers). Later tables
-have caveats that block a copy-paste rollout.
-
-### Phase A — append-only ledgers (low-risk pilot)
-
-| Table | Owner | Notes |
-|---|---|---|
-| `account_balance_logs` | `user_id` | Read-only after insert. `LogSource` includes `onboarding`/`eod_form` only. |
-| `eod_submissions` | `user_id` | Already scoped end-to-end in `eod.service.ts`. |
-| `habit_logs` | `user_id` | Append-mostly; updates only on the same day's row. |
-| `ai_request_logs` | `user_id` | New in this PR. Counter-only; never read by another user. |
-| `push_logs` | `user_id` | **Caveat**: written by `PushSchedulerService`, which runs on a single Fly VM. That writer needs the `service_role` exemption or the policy must allow inserts when `app.user_id IS NULL` (system path). |
-
-Pilot policy template:
+Policies compare `user_id` against `app.current_user_id()`, a `STABLE`
+function that reads the `app.current_user_id` GUC:
 
 ```sql
--- Run inside a manual migration after staging soak.
-ALTER TABLE eod_submissions ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY tenant_self_select_eod
-  ON eod_submissions
-  FOR SELECT
-  USING (
-    user_id = current_setting('app.user_id', true)
-    OR coalesce(current_setting('app.role', true), '') = 'owner'
-    OR coalesce(current_setting('app.role', true), '') = 'service'
-  );
-
-CREATE POLICY tenant_self_write_eod
-  ON eod_submissions
-  FOR ALL
-  USING (
-    user_id = current_setting('app.user_id', true)
-    OR coalesce(current_setting('app.role', true), '') = 'owner'
-    OR coalesce(current_setting('app.role', true), '') = 'service'
-  )
-  WITH CHECK (
-    user_id = current_setting('app.user_id', true)
-    OR coalesce(current_setting('app.role', true), '') = 'owner'
-    OR coalesce(current_setting('app.role', true), '') = 'service'
-  );
+CREATE OR REPLACE FUNCTION app.current_user_id() RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog AS $$
+  SELECT NULLIF(current_setting('app.current_user_id', true), '')
+$$;
 ```
 
-The `app.user_id` and `app.role` GUCs are populated by a Prisma middleware
-that runs `SET LOCAL app.user_id = $1, app.role = $2` at the start of each
-request's transaction. The middleware also runs `RESET app.user_id, app.role`
-on commit/rollback so a recycled pool connection can never inherit the
-previous request's principal.
+Two pieces populate that GUC:
 
-### Phase B — coach-keyed tables
+1. **`TenantContextInterceptor`** (`src/common/interceptors/`) binds
+   `{ userId, role }` to an `AsyncLocalStorage` for the life of the request.
+2. **`PrismaService.forTenant(userId)`** returns a client whose every model
+   operation is wrapped in `$transaction([set_config(...), query])`.
 
-| Table | Owner | Notes |
-|---|---|---|
-| `coach_notes` | `coach_id` (writer) + `user_id` (subject) | Both columns must be in the policy: a coach reads notes where `coach_id = current_user OR user_id = current_user`. |
-| `program_templates` | `coach_id` | Single-key policy. Coach owns. |
-| `coach_profiles` | `user_id` (= coach user) | Owner sees all; the coach themselves; coach's roster reads display-name fields only via a view. |
+Both details are load-bearing and neither is obvious:
 
-These need a *projection view* for read traffic so the policy doesn't
-collide with the owner-bypass ergonomics. We'll ship the views in the same
-migration that flips RLS on for these tables.
+- **It is an interceptor, not middleware.** Nest runs middleware *before*
+  guards, so `request.user` is still undefined at middleware time. The
+  previous `RlsContextMiddleware` read `req.user?.id` there and therefore
+  never set a context at all — it was a no-op for its entire lifetime.
+  Interceptors run after the guard chain, so `JwtAuthGuard` has already
+  attached the principal.
+- **The interceptor subscribes inside the ALS scope.** `next.handle()` is
+  deferred: the route handler does not run until something subscribes, which
+  happens after `intercept()` has returned and the scope has closed. Hence
+  the explicit `new Observable(subscriber => runWithTenant(...))` wrapper
+  rather than the obvious `runWithTenant(p, () => next.handle())`.
+- **`set_config`'s third argument is `true`.** That scopes the setting to the
+  surrounding transaction, so Postgres discards it on COMMIT or ROLLBACK. The
+  session-scoped form (`false`, what the old middleware used) survives on the
+  connection and hands the previous request's identity to whichever request
+  borrows it next.
+- **The `set_config` and the query are batched into one `$transaction([...])`.**
+  That is what guarantees they land on the same pooled connection. Issued as
+  two statements the pool is free to route them to different backends, which
+  was the other half of the old bug.
 
-### Phase C — financial profile and accounts
+### What is not covered
 
-`financial_profiles` and `financial_accounts` carry money. Flipping RLS
-here is a one-way door — a misconfigured policy drops all reads. Plan:
+`$queryRaw` / `$executeRaw` called directly on the client, and interactive
+`$transaction(async (tx) => ...)` callbacks, both bypass the `$allOperations`
+hook. Use `withTenantTransaction()` for raw or multi-statement work.
 
-1. Land Phase A; soak in production for at least one full week.
-2. Add an integration test that asserts the JWT sub-claim mismatch case
-   (user A's JWT, user B's row id in route param) returns 403, not 200,
-   with RLS *enabled in CI* against a copy of the schema.
-3. Then flip RLS on these tables behind a feature flag (`ENABLE_RLS_FINANCIAL`)
-   so we can revert by toggling the flag rather than a `DROP POLICY`.
+Genuinely cross-tenant work (schedulers, admin fan-out, federation
+summaries) goes through `prisma.unscoped`, named so an audit can grep every
+call site that intentionally runs without a tenant GUC.
 
-### Phase D — system tables
+### The migration is fail-closed
 
-`users`, `notification_preferences`, `user_preferences`, and
-`spending_dna_reports` come last. `users` in particular has policies that
-must allow **owner**, **the user themselves**, and (for `coach_id`-linked
-fields) the coach in the same row. These are the policies most likely to
-have edge cases that only show up in production, so they're scheduled
-after the pilot has caught any wiring issues.
+RLS is invisible to a role with SUPERUSER or BYPASSRLS, so a migration that
+"succeeded" against such a role proves nothing. The migration therefore
+aborts up front if `current_user` does not bypass RLS — applying policies as
+a role that they would immediately lock out is never what an operator meant.
 
-## Operator runbook for the eventual flip
+Supabase role grants (`service_role`, `anon`, `authenticated`) are wrapped in
+`pg_roles` existence guards so the migration also applies to a vanilla
+Postgres in CI, where those roles do not exist.
 
-Each of the four phases above is a manual migration:
+### Excluded tables
 
-1. Prepare an SQL file under `prisma/migrations/<ts>_rls_phase_<a..d>/migration.sql`.
-2. Test against a clone of production data:
-   `pg_dump prod | psql staging` then run the migration; verify policies
-   with `pg_policies` and run the integration test in step 3.
-3. Run the **denial test suite** against staging — a small Node script
-   that authenticates as user A and tries every cross-tenant combination
-   we already have route-guard tests for. Any 200 from staging that should
-   be a 403 = stop, do not ship.
-4. Cut a deploy whose only change is the migration. Watch
-   `/health/deep` (DB ping) and Sentry for the 30 minutes after the
-   `release_command` finishes.
-5. If anything regresses, run the rollback migration that drops the
-   policies for that table.
+`community_wins`, `community_posts`, and `ai_response_cache` are deliberately
+not covered. The first two are intentionally cross-tenant reads; the third is
+keyed by prompt hash, not by user.
+
+### Tests
+
+`test/rls-live.spec.ts` runs against a real Postgres and skips when
+`RLS_TEST_DATABASE_URL` is unset, so the default `npm test` stays hermetic.
+CI wires it up in the `rls-live` job.
+
+Mocks cannot verify a policy, and neither can the application role — it
+bypasses RLS by definition. The suite therefore creates a dedicated
+`rls_probe` role with `NOBYPASSRLS NOSUPERUSER` and connects as that, with
+`connection_limit=1` so every query provably reuses one backend and the
+pool-leak assertions are deterministic.
+
+It covers cross-tenant `findUnique` / `findMany` / `create` / `updateMany` /
+`deleteMany` denial, derived ownership through `account_balance_logs`, the
+no-context case, GUC clearing after each operation, interleaved concurrent
+tenants, and a regression pin that demonstrates the session-scoped
+`set_config` leak the old middleware shipped.
+
+## Follow-on ladder
+
+Full briefs, including the per-call-site exclusion list for slice 2, are in
+`RLS-LADDER.md`. Summary:
+
+This is slice 1. It lands the mechanism, the real migration path, and the
+live proof. It does **not** yet make RLS the enforcing layer in production,
+because two remaining steps are one-way doors that each deserve their own
+review.
+
+**Slice 2 — route services through the tenant-scoped client.**
+Roughly 30 services still call `prisma.<model>` directly rather than
+`prisma.forCurrentTenant().<model>`. Until they are converted, the policies
+are correct but the runtime does not exercise them. Convert per module,
+leaning on the existing per-module tests, and use `prisma.unscoped`
+explicitly wherever cross-tenant access is genuinely intended.
+
+**Slice 3 — flip the runtime role to non-BYPASSRLS.**
+The application currently connects as a role that bypasses RLS, so the
+policies do not constrain it. Flipping that is the step that actually turns
+the control on, and it is the step that can black-hole every read if a
+policy is wrong. It should land alone, behind a flag, after slice 2 has
+soaked. The migration's fail-closed precondition is also removed here, since
+by then the deploying role legitimately no longer bypasses RLS.
+
+**Ledger repair — duplicate migration timestamps.**
+`20260423000000_baseline` and `20260423000000_init` share a timestamp and
+both run `CREATE TYPE "Role"`. They sort adjacently, so `prisma migrate
+deploy` aborts with `42710 type "Role" already exists` on any *fresh*
+database. Production is unaffected (both are already recorded as applied),
+but the ledger cannot rebuild from empty, which blocks disaster recovery and
+forces CI to use `db push` plus explicit SQL. Repairing it means rewriting
+already-applied migrations, so it needs its own PR with a
+`migrate resolve` plan — see RUNBOOK.md.
 
 ## Status today
 
 - HTTP layer: JwtAuthGuard + TenantGuard + OwnsStudentGuard + ClientCoachLinkedGuard.
 - Service layer: `assertOwnsRecord` / `assertCoachOwnsRecord` / `scopeToSelf` / `scopeToCoach`.
-- DB layer (RLS): not enabled. Migration plan and operator actions documented above.
+- DB layer (RLS): policies applied and proven by live tests; **not yet
+  enforcing in production** because the runtime role still bypasses RLS
+  (slice 3) and most services still use the unscoped client (slice 2).
 
 The combination of HTTP + service layer is what protects production today.
-RLS is an additional layer planned for after the policies and the
-SET-LOCAL middleware have soaked behind a feature flag.
 
 ## Cross-app federation surface (`/api/admin/federation/*`)
 

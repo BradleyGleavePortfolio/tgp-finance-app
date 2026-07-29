@@ -14,9 +14,13 @@ common/
   filters/
     http-exception.filter.ts    Structured error envelope, no stack traces in prod
   interceptors/
+    tenant-context.interceptor.ts
+                                Binds the authenticated principal to an ALS
+                                context for the life of the request
     transform.interceptor.ts    Wraps responses in { data, success, timestamp }
     decimal-to-number.interceptor.ts
                                 Converts Prisma.Decimal → Number on outbound
+  tenant-context.ts             AsyncLocalStorage store for the request principal
   validators/
     schemas.ts                  Zod schemas shared between mobile and backend
   money.ts                      toN() / toNullableN() — Decimal → Number coercion
@@ -54,6 +58,24 @@ common/
   `{ data: <body>, success: true, timestamp: <ISO> }`. The mobile
   API client unwraps in its single response interceptor, so
   consumers see the original body.
+- **`TenantContextInterceptor`** — registered **first** in
+  `app.module.ts`, which makes it the outermost interceptor, so its
+  AsyncLocalStorage scope is still open while the route handler runs.
+  Reads `request.user` and binds `{ userId, role }` for
+  `PrismaService.forCurrentTenant()` to pick up.
+
+  Two things about it are deliberate and easy to break:
+
+  It is an **interceptor, not middleware**. Nest runs middleware before
+  guards, so `request.user` is undefined at middleware time. The
+  `RlsContextMiddleware` this replaced read it there and was a no-op for
+  its whole lifetime.
+
+  It subscribes to `next.handle()` **inside** the ALS scope. Nest defers
+  the handler until subscription, which happens after `intercept()`
+  returns. The obvious `runWithTenant(p, () => next.handle())` closes the
+  scope before the handler ever runs; `test/tenant-context.spec.ts` fails
+  if you simplify it back to that.
 
 ## Validators
 
@@ -77,6 +99,22 @@ The naive code path (`a.balance + 100`) coerces to string and
 silently corrupts the result. The reason `toN` exists is to make the
 Decimal → Number coercion deliberate and greppable.
 
+## Tenant context
+
+`tenant-context.ts` holds the request principal in an `AsyncLocalStorage`:
+
+- `runWithTenant(principal, fn)` — opens a scope.
+- `getTenantPrincipal()` — returns the principal or `undefined`.
+- `requireTenantPrincipal()` — throws when there is none, so an unscoped
+  database call surfaces as a 500 rather than a silently empty result set
+  under RLS.
+
+Background jobs and schedulers have no request, so they have no principal.
+They either wrap their work in an explicit `runWithTenant()` block or use
+`prisma.unscoped` when the work is genuinely cross-tenant.
+
+See `docs/TENANCY.md` for how this reaches Postgres and what RLS does with it.
+
 ## Security & tenancy
 
 The decorators and guards in this folder + `auth/guards/` are the
@@ -84,9 +122,20 @@ entire access-control surface. If you find yourself reaching for a
 new guard, either extend `OwnsStudentGuard` (for "coach owns target")
 or wrap an existing one — don't bypass the global chain.
 
+## Release provenance
+
+`env.ts` treats a production boot with neither `RELEASE_SHA` nor
+`RELEASE_VERSION` as fatal. An image that cannot name its own commit cannot
+answer "is this security fix actually live?", which makes
+`/system/release-info`, Sentry releases, and the deploy smoke check useless
+at the moment you most need them. CI supplies it as the `RELEASE_VERSION`
+Docker build arg.
+
 ## Environment variables
 
-None unique to this folder. The interceptors read no config.
+The interceptors read no config. `env.ts` is the exception: it owns
+`REQUIRED_ENV_VARS` and the boot-time gate for every other module's config,
+including the release-provenance rule above.
 
 ## Failure modes
 

@@ -6,8 +6,10 @@ primary region `sjc`).
 ## Two paths
 
 There are two supported ways to deploy. They run the same `release_command`
-on the Fly side (`bash ./scripts/release.sh` → `prisma migrate deploy` with
-baseline-recovery fallback). The script is bash-only (`set -euo pipefail`),
+on the Fly side (`bash ./scripts/release.sh` → `prisma migrate deploy`; any
+migration failure aborts the release, with no `db push` fallback — see
+"Recovering a diverged migration ledger" in `RUNBOOK.md`). The script is
+bash-only (`set -euo pipefail`),
 so `fly.toml` invokes it with `bash` explicitly — invoking via plain `sh`
 fails on Fly's release VM where `/bin/sh` is dash (`set: Illegal option -`).
 

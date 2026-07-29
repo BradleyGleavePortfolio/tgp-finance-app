@@ -69,6 +69,18 @@ matters and is not arbitrary:
    (`/api/auth/me`, `/api/auth/logout`, `/api/auth/select-role`,
    `/api/invites/*`) bypass this guard.
 
+Three interceptors are registered. `TenantContextInterceptor` is registered
+**first**, which makes it the outermost — its AsyncLocalStorage scope has to
+still be open while the route handler runs, so everything the handler awaits
+can see the principal.
+
+1. **TenantContextInterceptor** — binds `{ userId, role }` from
+   `request.user` to an ALS context. This is what
+   `PrismaService.forCurrentTenant()` reads to set the transaction-local
+   `app.current_user_id` GUC that RLS policies compare against. It is an
+   interceptor rather than middleware because Nest runs middleware *before*
+   guards, where `request.user` does not exist yet. See `docs/TENANCY.md`.
+
 Two response interceptors run after the handler:
 
 1. **DecimalToNumberInterceptor** — walks the response and replaces every
@@ -340,5 +352,33 @@ so a single auth token can serve both deploys.
   response envelope + Decimal→Number behavior
 - `push-sender.service.spec.ts`, `push-scheduler.service.spec.ts` — dedupe
   + cron behavior
+- `tenant-context.spec.ts` — ALS propagation through Nest's deferred handler
+  invocation, and concurrent-request isolation
 
 Run with `npm run -w backend test` or `npm run -w backend test:cov`.
+
+### Live RLS tests
+
+`test/rls-live.spec.ts` needs a real Postgres and **skips itself** when
+`RLS_TEST_DATABASE_URL` is unset, so the default `npm test` stays hermetic.
+
+```bash
+docker run --rm -d -p 5432:5432 \
+  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=tgp_rls_test postgres:16
+
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/tgp_rls_test
+npx prisma db push --skip-generate
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f prisma/migrations/20260729000000_rls_tenant_isolation/migration.sql
+
+RLS_TEST_DATABASE_URL="$DATABASE_URL" npx jest test/rls-live.spec.ts
+```
+
+`db push` rather than `migrate deploy` is deliberate: the ledger has a
+duplicate-timestamp defect that blocks `migrate deploy` on a fresh database.
+It is documented in `prisma/migrations/README.md` and does not affect
+production. CI runs the same sequence in the `rls-live` job.
+
+The suite connects as a purpose-built `rls_probe` role with
+`NOBYPASSRLS NOSUPERUSER`, because the normal application role bypasses RLS
+and therefore cannot observe a policy at all.

@@ -64,6 +64,12 @@ jobs:
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
           NODE_ENV: production
+          # The deploy step bakes this same value in as a Docker build arg.
+          # Setting it here keeps the gate honest: src/common/env.ts now
+          # treats missing release provenance as fatal under NODE_ENV=production,
+          # so without this the gate would fail on a condition the real deploy
+          # does not actually have.
+          RELEASE_VERSION: ${{ github.sha }}
         run: |
           # Mirror src/main.ts assertRequiredEnv so a missing secret never reaches Fly.
           missing=()
@@ -74,7 +80,27 @@ jobs:
             echo "::error::Missing required env vars: ${missing[*]}"
             exit 1
           fi
+          if [ -z "${RELEASE_VERSION}" ]; then
+            echo "::error::RELEASE_VERSION is empty; the deployed image would be unattributable"
+            exit 1
+          fi
           echo "All required env vars present."
+
+      # Run the real checker rather than trusting the bash mirror above to stay
+      # in sync with it. The mirror exists so the job fails fast with a readable
+      # message; this step is what actually enforces src/common/env.ts.
+      - name: Validate required env (authoritative)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          CORS_ORIGINS: ${{ secrets.CORS_ORIGINS }}
+          NODE_ENV: production
+          RELEASE_VERSION: ${{ github.sha }}
+        run: npm run check:env
 
   deploy:
     name: flyctl deploy --remote-only
@@ -92,6 +118,21 @@ jobs:
           ref: ${{ github.event.inputs.ref || github.ref }}
 
       - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      # github.sha is the SHA of the ref that *triggered* the workflow, which
+      # is not the ref that was checked out when a workflow_dispatch supplies
+      # a different one. Baking that in would attribute the image to a commit
+      # it was not built from, so resolve what is actually on disk.
+      - name: Resolve deployed commit SHA
+        id: sha
+        run: |
+          resolved=$(git rev-parse HEAD)
+          if [ -z "$resolved" ]; then
+            echo "::error::Could not resolve HEAD; refusing to build an unattributable image"
+            exit 1
+          fi
+          echo "value=$resolved" >> "$GITHUB_OUTPUT"
+          echo "Deploying commit $resolved"
 
       # Deploy with Sentry sourcemap upload wired in. RELEASE_VERSION is the
       # commit SHA — it lands as a Docker build arg (so the build-time script
@@ -112,7 +153,17 @@ jobs:
           SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+          RELEASE_SHA: ${{ steps.sha.outputs.value }}
         run: |
+          # An empty build arg would silently produce an image whose
+          # /system/release-info reports release_sha: null, which is exactly
+          # the unattributable state the env gate now refuses to boot. Fail
+          # here rather than after the rolling deploy has already started.
+          if [ -z "${RELEASE_SHA}" ]; then
+            echo "::error::RELEASE_SHA is empty; refusing to build an unattributable image"
+            exit 1
+          fi
+
           # --release-command-timeout 15m: Fly's default is 5min, which has
           # been tripping consistently since 2026-05-09 even though the
           # migrations themselves complete in seconds. The wait-for-destroyed
@@ -122,7 +173,7 @@ jobs:
           # 15min and we will see it in the log before flyctl gives up).
           flyctl deploy --remote-only --config fly.toml --strategy rolling \
             --release-command-timeout 15m \
-            --build-arg RELEASE_VERSION="${GITHUB_SHA}" \
+            --build-arg RELEASE_VERSION="${RELEASE_SHA}" \
             --build-arg SENTRY_DSN="${SENTRY_DSN}" \
             --build-arg SENTRY_ORG="${SENTRY_ORG}" \
             --build-arg SENTRY_PROJECT="${SENTRY_PROJECT}" \
@@ -141,11 +192,49 @@ jobs:
           echo "[smoke] /health did not return 200 after 5 attempts" >&2
           exit 1
 
-      - name: Smoke check — /system/release-info
-        run: curl -fsS https://tgp-finance-api.fly.dev/system/release-info | head -c 1024 || true
+      # This is the step that answers "is this commit actually serving
+      # traffic?". Both smoke checks below used to end in `|| true`, so a
+      # rolling deploy that left the old image in place still reported green.
+      # A deploy that cannot be attributed to a commit is not a deploy we can
+      # verify a security fix against, so a mismatch now fails the job.
+      - name: Smoke check — /system/release-info reports this commit
+        env:
+          RELEASE_SHA: ${{ steps.sha.outputs.value }}
+        run: |
+          for i in 1 2 3 4 5; do
+            body=$(curl -fsS https://tgp-finance-api.fly.dev/system/release-info) && break
+            echo "[smoke] release-info attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ -z "${body:-}" ]; then
+            echo "::error::/system/release-info unreachable after 5 attempts"
+            exit 1
+          fi
+          echo "$body" | head -c 1024
+          deployed=$(node -p "JSON.parse(process.argv[1]).release_sha ?? ''" "$body")
+          if [ "$deployed" != "$RELEASE_SHA" ]; then
+            echo "::error::Deployed release_sha '$deployed' does not match '$RELEASE_SHA'"
+            exit 1
+          fi
+          echo "[smoke] release_sha matches $RELEASE_SHA"
 
+      # Fails on the database check only. `status` also goes to "degraded"
+      # when the AI circuit breaker is open, which is an upstream condition
+      # rather than a bad release — blocking a deploy on that would make the
+      # gate something operators route around.
       - name: Smoke check — /health/deep
-        run: curl -fsS https://tgp-finance-api.fly.dev/health/deep | head -c 1024 || true
+        run: |
+          body=$(curl -fsS https://tgp-finance-api.fly.dev/health/deep)
+          echo "$body" | head -c 1024
+          db_ok=$(node -p "String(JSON.parse(process.argv[1]).checks?.database?.ok === true)" "$body")
+          status=$(node -p "JSON.parse(process.argv[1]).status ?? ''" "$body")
+          if [ "$db_ok" != "true" ]; then
+            echo "::error::/health/deep database check failed"
+            exit 1
+          fi
+          if [ "$status" != "ok" ]; then
+            echo "::warning::/health/deep reported '$status' (database is up; check the AI breaker)"
+          fi
 
       - name: Record deploy reason
         if: ${{ github.event_name == 'workflow_dispatch' }}

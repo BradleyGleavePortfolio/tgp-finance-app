@@ -25,7 +25,9 @@ Last verified: 2026-05-09. Latest commit on `main`: `cdcacba feat(stage-3): coac
 flyctl deploy -a tgp-finance-api
 ```
 
-The release-VM runs `bash ./scripts/release.sh`, which wraps `prisma migrate deploy` with baseline-recovery fallback for Prisma errors P3005 / P3009 / P3018. If migration fails for any other reason the release aborts and no traffic is shifted. The script is invoked via `bash` (not `sh`) because Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo pipefail`.
+The release-VM runs `bash ./scripts/release.sh`, which runs `prisma migrate deploy`. **Any** migration failure aborts the release and no traffic is shifted. The script is invoked via `bash` (not `sh`) because Fly's release-VM `/bin/sh` is dash, which rejects the script's `set -euo pipefail`.
+
+The script no longer falls back to `prisma db push --accept-data-loss` on baseline conflicts. Recovery is now a deliberate operator action — see [Recovering a diverged migration ledger](#recovering-a-diverged-migration-ledger).
 
 To run migrations only (without redeploying the app):
 
@@ -80,6 +82,51 @@ Remediation:
    ```
 3. Re-run the GitHub Actions deploy workflow. The workflow now passes `--release-command-timeout 15m` and `release.sh` itself wraps each Prisma step in `timeout` so future hangs surface within minutes with a clear error rather than chewing the full Fly timeout.
 
+### Recovering a diverged migration ledger
+
+`release.sh` used to catch baseline conflicts and silently run `prisma db push --accept-data-loss`. That is gone. It was wrong for two independent reasons:
+
+- `db push --accept-data-loss` drops any column or table not present in `schema.prisma`, without confirmation, against production.
+- `db push` reconciles the **schema only**. It does not execute migration SQL, so it skips policies, functions, and grants. A release could come up with no RLS whatsoever and still report success.
+
+When `migrate deploy` fails, the release aborts. Diagnose before acting:
+
+```bash
+flyctl ssh console -a tgp-finance-api -C "npx prisma migrate status"
+```
+
+Then pick the matching recovery:
+
+| Situation | Action |
+|---|---|
+| Migration failed partway and left nothing behind | `npx prisma migrate resolve --rolled-back <name>`, then redeploy |
+| Migration's effects already exist (hand-applied, or a pre-ledger environment) | `npx prisma migrate resolve --applied <name>`, then redeploy |
+| Fresh/empty database hitting `42710 type "Role" already exists` | Known defect — duplicate timestamps on `20260423000000_baseline` and `20260423000000_init`. See `backend/prisma/migrations/README.md`. Production is unaffected |
+
+Re-verify after any resolve:
+
+```bash
+flyctl ssh console -a tgp-finance-api -C "npx prisma migrate status"
+```
+
+#### The destructive escape hatch
+
+If forward-syncing the schema really is correct and no column drop matters, `release.sh` honours:
+
+```
+ALLOW_DESTRUCTIVE_DB_PUSH=true
+```
+
+It defaults to `false` and prints loud warnings. Do not set this on production without a reason you would defend in a postmortem.
+
+After using it, `db push` will have skipped every non-schema migration — reconcile `_prisma_migrations` and re-apply the RLS migration by hand. Confirm RLS actually exists before calling the incident closed:
+
+```bash
+psql "$DATABASE_URL" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'public'"
+```
+
+A count of zero means tenant isolation is not deployed.
+
 ---
 
 ## Roll back
@@ -116,7 +163,11 @@ flyctl machine list -a tgp-finance-api
 flyctl checks list -a tgp-finance-api
 ```
 
-The app exposes the Trust Center capability flags at `/api/system/trust-meta` and a release-info endpoint at `/api/system/release-info` returning `RELEASE_SHA`, `RELEASE_NAME`, and the `package.json` version.
+The app exposes the Trust Center capability flags at `/api/system/trust-meta` and a release-info endpoint at `/api/system/release-info`.
+
+`release_sha` is the deployed **commit SHA** and is the field that answers "is this fix actually live?". It resolves `RELEASE_SHA` then `RELEASE_VERSION` (the Docker build arg CI sets to the commit). It no longer falls back to `FLY_RELEASE_VERSION`, which is Fly's monotonic release counter (`v42`) and cannot identify a commit; that value is now reported separately as `fly_release_version`.
+
+A production boot with neither `RELEASE_SHA` nor `RELEASE_VERSION` set is **fatal** — `assertRequiredEnv` refuses to start rather than serve traffic that cannot be attributed to a commit. The deploy workflow asserts the live `release_sha` equals the SHA it built before it will report success.
 
 ---
 
@@ -207,7 +258,7 @@ This is the audit-flagged stop-the-press bug. The current gate is `ENABLE_DEV_BA
 
 ### Migration P3005 / P3009 / P3018 on deploy
 
-The release script handles these via baseline-recovery; if it still fails, the schema is in an unexpected state. Open `backend/docs/DEPLOY.md` and follow the baseline-repair procedure.
+The release script no longer auto-recovers from these — it aborts, deliberately. Follow [Recovering a diverged migration ledger](#recovering-a-diverged-migration-ledger) above, and `backend/prisma/migrations/README.md` for the known duplicate-timestamp defect that produces `42710 type "Role" already exists` on a fresh database.
 
 ### Perplexity sliding-window rate limit hits
 
@@ -218,7 +269,10 @@ The release script handles these via baseline-recovery; if it still fails, the s
 ## Companion docs
 
 - `README.md` — operator-facing reference (env vars, what is in the app, operator actions)
-- `backend/docs/DEPLOY.md` — full Fly deploy procedure plus baseline-recovery
+- `backend/docs/DEPLOY.md` — full Fly deploy procedure
+- `backend/docs/TENANCY.md` — tenant isolation layers and RLS wiring
+- `backend/docs/RLS-LADDER.md` — remaining RLS slices and the migration-ledger defect
+- `backend/prisma/migrations/README.md` — migration ledger and recovery
 - `backend/src/admin/README.md` — federation surface module-level doc
 - `mobile/DESIGN.md` — editorial register and brand doctrine
 - `EAS-BUILD.md` — mobile production build commands

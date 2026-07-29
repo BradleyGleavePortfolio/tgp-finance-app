@@ -62,6 +62,17 @@ export function checkRequiredEnv(env: NodeJS.ProcessEnv = process.env): EnvCheck
     );
   }
 
+  // Release provenance. An unattributable production image is not permitted:
+  // without it, /system/release-info, Sentry releases, and the deploy smoke
+  // check cannot answer "which commit is actually serving traffic?", so a
+  // security fix cannot be confirmed as deployed. CI supplies this as the
+  // RELEASE_VERSION Docker build arg (see .github/workflows/deploy-backend.yml).
+  if (env.NODE_ENV === 'production' && !env.RELEASE_SHA && !env.RELEASE_VERSION) {
+    warnings.push(
+      'Release provenance missing (not permitted in production): set RELEASE_SHA or RELEASE_VERSION to the deployed commit SHA',
+    );
+  }
+
   // Soft warnings — non-fatal but worth surfacing in the console output.
   if (env.NODE_ENV === 'production' && !env.CORS_ORIGINS) {
     warnings.push(

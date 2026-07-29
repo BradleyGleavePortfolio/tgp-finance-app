@@ -177,6 +177,7 @@ If anything in the day-one checklist fails, that is the first ticket.
 - `README.md` — operator-facing reference (env vars, what is in the app, operator actions, Stripe TBD, federation contract)
 - `RUNBOOK.md` — daily-ops handbook for `tgp-finance-api`
 - `EAS-BUILD.md` — mobile production build commands and common errors
-- `backend/docs/DEPLOY.md` — full Fly deploy procedure plus baseline-recovery
+- `backend/docs/DEPLOY.md` — full Fly deploy procedure
+- `backend/docs/TENANCY.md` — tenant isolation layers and how RLS is wired
 - `backend/src/admin/README.md` — federation surface module-level doc
 - `mobile/DESIGN.md` — editorial register and brand doctrine
